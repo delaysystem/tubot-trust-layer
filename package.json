@@ -21,6 +21,6 @@
     "test:smoke": "bun scripts/smoke.ts"
   },
   "dependencies": {
-    "@openredaction/core": "1.1.5"
+    "@openredaction/core": "2.0.2"
   }
 }
