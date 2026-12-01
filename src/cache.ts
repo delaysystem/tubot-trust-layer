@@ -1,9 +1,10 @@
 /**
- * PII-free result cache for detect/moderate (D1-backed).
+ * PII-free result cache for detect/moderate (Cloudflare Cache API + isolate-local LRU).
  *
  * Why: provider legs (Workers AI NER, guard, clef-flash) stall for seconds
  * under load, and identical texts are re-scanned across sessions, turns,
- * and lanes. A cache hit answers in milliseconds without touching inference.
+ * and lanes. A cache hit answers in milliseconds without touching inference
+ * or D1 (zero D1 reads/writes/storage; automatic TTL via Cache-Control).
  *
  * Privacy: keys are one-way SHA-256 hashes of the canonical request; values
  * store span OFFSETS only (text is re-sliced from the request at lookup, so
@@ -78,41 +79,110 @@ export async function moderateCacheKey(text: string, options?: ModerateOptions):
   return `${CACHE_VERSION}:moderate:${await sha256Hex(JSON.stringify(moderateCacheParts(text, options)))}`;
 }
 
-export async function cacheGet(db: D1Database, key: string, now = Date.now()): Promise<string | null> {
-  const row = await db
-    .prepare(`SELECT value, expires_at FROM trust_cache WHERE key = ?`)
-    .bind(key)
-    .first<{ value: string; expires_at: number }>();
-  if (!row) return null;
-  if (row.expires_at <= now) {
-    await db.prepare(`DELETE FROM trust_cache WHERE key = ?`).bind(key).run();
+interface LocalCacheEntry {
+  value: string;
+  expiresAt: number;
+}
+
+const LOCAL_CACHE_MAX = 512;
+const LOCAL_CACHE = new Map<string, LocalCacheEntry>();
+
+function defaultEdgeCache(): Cache | null {
+  return typeof caches !== "undefined" && (caches as unknown as { default?: Cache }).default
+    ? (caches as unknown as { default: Cache }).default
+    : null;
+}
+
+function cacheRequest(key: string): Request {
+  return new Request(`https://trust-cache.internal/${encodeURIComponent(key)}`);
+}
+
+function localCacheSet(key: string, value: string, expiresAt: number): void {
+  if (LOCAL_CACHE.has(key)) {
+    LOCAL_CACHE.delete(key);
+  } else if (LOCAL_CACHE.size >= LOCAL_CACHE_MAX) {
+    const oldest = LOCAL_CACHE.keys().next().value;
+    if (oldest !== undefined) LOCAL_CACHE.delete(oldest);
+  }
+  LOCAL_CACHE.set(key, { value, expiresAt });
+}
+
+export function clearLocalCache(): void {
+  LOCAL_CACHE.clear();
+}
+
+export async function cacheGet(_db: D1Database | undefined, key: string, now = Date.now()): Promise<string | null> {
+  const local = LOCAL_CACHE.get(key);
+  if (local) {
+    if (local.expiresAt <= now) {
+      LOCAL_CACHE.delete(key);
+      const edge = defaultEdgeCache();
+      if (edge) await edge.delete(cacheRequest(key)).catch(() => undefined);
+      return null;
+    }
+    // Refresh LRU recency.
+    LOCAL_CACHE.delete(key);
+    LOCAL_CACHE.set(key, local);
+    return local.value;
+  }
+
+  const edge = defaultEdgeCache();
+  if (!edge) return null;
+
+  const res = await edge.match(cacheRequest(key)).catch(() => undefined);
+  if (!res) return null;
+
+  const expHeader = res.headers.get("x-expires-at");
+  const expiresAt = expHeader !== null ? Number(expHeader) : now + CACHE_TTL_MS;
+  if (Number.isFinite(expiresAt) && expiresAt <= now) {
+    await edge.delete(cacheRequest(key)).catch(() => undefined);
     return null;
   }
-  return row.value;
+
+  const value = await res.text();
+  localCacheSet(key, value, Number.isFinite(expiresAt) ? expiresAt : now + CACHE_TTL_MS);
+  return value;
 }
 
 export async function cachePut(
-  db: D1Database,
+  _db: D1Database | undefined,
   key: string,
   value: string,
   ttlMs: number = CACHE_TTL_MS,
   now = Date.now()
 ): Promise<void> {
-  await db
-    .prepare(
-      `INSERT OR REPLACE INTO trust_cache (key, value, created_at, expires_at) VALUES (?, ?, ?, ?)`
-    )
-    .bind(key, value, now, now + ttlMs)
-    .run();
+  const expiresAt = now + ttlMs;
+  localCacheSet(key, value, expiresAt);
+
+  const edge = defaultEdgeCache();
+  if (!edge) return;
+
+  const maxAge = Math.max(1, Math.floor(ttlMs / 1000));
+  const response = new Response(value, {
+    headers: {
+      "content-type": "application/json",
+      "cache-control": `public, max-age=${maxAge}`,
+      "x-expires-at": String(expiresAt),
+    },
+  });
+  await edge.put(cacheRequest(key), response).catch(() => undefined);
 }
 
-export async function cacheDelete(db: D1Database, key: string): Promise<void> {
-  await db.prepare(`DELETE FROM trust_cache WHERE key = ?`).bind(key).run();
+export async function cacheDelete(_db: D1Database | undefined, key: string): Promise<void> {
+  LOCAL_CACHE.delete(key);
+  const edge = defaultEdgeCache();
+  if (edge) await edge.delete(cacheRequest(key)).catch(() => undefined);
 }
 
-export async function pruneCache(db: D1Database, now = Date.now()): Promise<number> {
-  const result = await db.prepare(`DELETE FROM trust_cache WHERE expires_at < ?`).bind(now).run();
-  return result.meta?.changes ?? 0;
+export async function pruneCache(_db?: D1Database, now = Date.now()): Promise<number> {
+  let pruned = 0;
+  for (const [k, entry] of LOCAL_CACHE) {
+    if (entry.expiresAt <= now) {
+      LOCAL_CACHE.delete(k);
+      pruned++;
+    }
+  }
+  return pruned;
 }
 
 export interface CachedSpan {

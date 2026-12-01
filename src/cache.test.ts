@@ -1,8 +1,9 @@
-import { describe, it, expect } from "bun:test";
+import { describe, it, expect, beforeEach } from "bun:test";
 import {
   cacheDelete,
   cacheGet,
   cachePut,
+  clearLocalCache,
   detectCacheKey,
   moderateCacheKey,
   pruneCache,
@@ -11,57 +12,21 @@ import {
   stripSpanText,
   stripVerdict,
 } from "./cache";
-import { initDatabase } from "./storage";
 
-/** Minimal Map-backed D1 mock supporting the cache statements. */
-function createMockD1() {
-  const rows = new Map<string, { value: string; created_at: number; expires_at: number }>();
-  const db = {
-    rows,
-    prepare(query: string) {
-      const q = query;
-      return {
-        _params: [] as any[],
-        bind(...values: any[]) {
-          this._params = values;
-          return this;
-        },
-        async first() {
-          if (q.includes("FROM trust_cache WHERE key = ?")) {
-            const row = rows.get(this._params[0]);
-            return row ? { value: row.value, expires_at: row.expires_at } : null;
-          }
-          return null;
-        },
-        async run() {
-          if (q.startsWith("INSERT OR REPLACE INTO trust_cache")) {
-            const [key, value, created_at, expires_at] = this._params;
-            rows.set(key, { value, created_at, expires_at });
-            return { meta: { changes: 1 } };
-          }
-          if (q.startsWith("DELETE FROM trust_cache WHERE key = ?")) {
-            const gone = rows.delete(this._params[0]) ? 1 : 0;
-            return { meta: { changes: gone } };
-          }
-          if (q.startsWith("DELETE FROM trust_cache WHERE expires_at < ?")) {
-            let gone = 0;
-            for (const [k, v] of rows) {
-              if (v.expires_at < this._params[0]) {
-                rows.delete(k);
-                gone++;
-              }
-            }
-            return { meta: { changes: gone } };
-          }
-          return { meta: { changes: 0 } }; // CREATE TABLE / INDEX no-ops
-        },
-      };
+/** D1 mock that throws if any cache operation ever touches D1. */
+function createForbiddenD1(): D1Database {
+  return {
+    prepare() {
+      throw new Error("cache must not touch D1");
     },
-  };
-  return db as unknown as D1Database & { rows: typeof rows };
+  } as unknown as D1Database;
 }
 
 describe("trust result cache", () => {
+  beforeEach(() => {
+    clearLocalCache();
+  });
+
   it("hashes stably to 64 hex chars", async () => {
     const a = await sha256Hex("hello");
     expect(a).toMatch(/^[0-9a-f]{64}$/);
@@ -94,24 +59,59 @@ describe("trust result cache", () => {
     expect(await moderateCacheKey("text", { useClef: false })).not.toBe(base);
   });
 
-  it("round-trips values and honors TTL", async () => {
-    const db = createMockD1();
-    await initDatabase(db);
+  it("round-trips values and honors TTL with zero D1 calls", async () => {
+    const db = createForbiddenD1();
     expect(await cacheGet(db, "missing")).toBeNull();
     await cachePut(db, "k", "v", 60000, 1000);
     expect(await cacheGet(db, "k", 2000)).toBe("v");
     expect(await cacheGet(db, "k", 61001)).toBeNull();
-    expect((db as any).rows.has("k")).toBe(false); // expired rows are deleted
   });
 
-  it("prunes only expired rows and reports the count", async () => {
-    const db = createMockD1();
+  it("prunes only expired rows from local cache and reports the count", async () => {
+    const db = createForbiddenD1();
     await cachePut(db, "old", "v", 1000, 1000);
     await cachePut(db, "new", "v", 60000, 1000);
     expect(await pruneCache(db, 5000)).toBe(1);
     expect(await cacheGet(db, "new", 5000)).toBe("v");
     await cacheDelete(db, "new");
     expect(await cacheGet(db, "new", 5000)).toBeNull();
+  });
+
+  it("reads and writes through caches.default on cold isolates", async () => {
+    const store = new Map<string, Response>();
+    const prevCaches = (globalThis as any).caches;
+    (globalThis as any).caches = {
+      default: {
+        async match(req: Request) {
+          const hit = store.get(req.url);
+          return hit ? hit.clone() : undefined;
+        },
+        async put(req: Request, res: Response) {
+          store.set(req.url, res.clone());
+        },
+        async delete(req: Request) {
+          return store.delete(req.url);
+        },
+      },
+    };
+    try {
+      const db = createForbiddenD1();
+      await cachePut(db, "edge-key", "{\"ok\":true}", 120_000, 1000);
+      expect(store.size).toBe(1);
+      const saved = [...store.values()][0]!;
+      expect(saved.headers.get("cache-control")).toBe("public, max-age=120");
+
+      // Simulate cold isolate: clear local LRU, read back from caches.default.
+      clearLocalCache();
+      expect(await cacheGet(db, "edge-key", 2000)).toBe("{\"ok\":true}");
+
+      // Delete removes from both local LRU and edge cache.
+      await cacheDelete(db, "edge-key");
+      expect(store.size).toBe(0);
+      expect(await cacheGet(db, "edge-key", 2000)).toBeNull();
+    } finally {
+      (globalThis as any).caches = prevCaches;
+    }
   });
 
   it("strips span text and rehydrates offsets losslessly", () => {

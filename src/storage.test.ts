@@ -151,7 +151,8 @@ describe("storage.ts", () => {
         .all() as { name: string }[];
       const indexNames = indexes.map((i) => i.name);
 
-      expect(indexNames).toContain("idx_pii_tokens_vault");
+      expect(indexNames).not.toContain("idx_pii_tokens_vault");
+      expect(indexNames).toContain("idx_pii_tokens_token_id");
       expect(indexNames).toContain("idx_pii_vault_expires");
     });
 

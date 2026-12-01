@@ -50,7 +50,6 @@ export const SCHEMA_STATEMENTS = [
   expires_at INTEGER,
   PRIMARY KEY (vault_id, token_id)
 )`,
-  `CREATE INDEX IF NOT EXISTS idx_pii_tokens_vault ON pii_tokens(vault_id)`,
   `CREATE INDEX IF NOT EXISTS idx_pii_tokens_token_id ON pii_tokens(token_id)`,
   `CREATE INDEX IF NOT EXISTS idx_pii_tokens_expires ON pii_tokens(expires_at)`,
   `CREATE INDEX IF NOT EXISTS idx_pii_vault_expires ON pii_vault(expires_at)`,
@@ -124,8 +123,17 @@ export async function storeVaultRecord(
 
   const vaultStmt = db
     .prepare(
-      `INSERT OR REPLACE INTO pii_vault (vault_id, tenant_id, salt, iv, encrypted_data, pii_types, item_count, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO pii_vault (vault_id, tenant_id, salt, iv, encrypted_data, pii_types, item_count, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(vault_id) DO UPDATE SET
+         tenant_id = excluded.tenant_id,
+         salt = excluded.salt,
+         iv = excluded.iv,
+         encrypted_data = excluded.encrypted_data,
+         pii_types = excluded.pii_types,
+         item_count = excluded.item_count,
+         created_at = excluded.created_at,
+         expires_at = excluded.expires_at`
     )
     .bind(
       record.vaultId,
@@ -142,8 +150,15 @@ export async function storeVaultRecord(
   const tokenStmts = tokens.map((token) =>
     db
       .prepare(
-        `INSERT OR REPLACE INTO pii_tokens (token_id, vault_id, tenant_id, pii_type, iv, encrypted_value, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO pii_tokens (token_id, vault_id, tenant_id, pii_type, iv, encrypted_value, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(vault_id, token_id) DO UPDATE SET
+           tenant_id = excluded.tenant_id,
+           pii_type = excluded.pii_type,
+           iv = excluded.iv,
+           encrypted_value = excluded.encrypted_value,
+           created_at = excluded.created_at,
+           expires_at = excluded.expires_at`
       )
       .bind(
         token.tokenId,

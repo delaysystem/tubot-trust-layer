@@ -307,6 +307,13 @@ function requestAi(env: Env): Env["AI"] {
  * (pre-existing 8s behavior, now named); the timed-out probe aborts so the
  * loser stops before its next model round instead of running on. */
 const HEALTH_PROBE_TIMEOUT_MS = 8000;
+const HEALTH_CACHE_TTL_MS = 60_000;
+
+let cachedHealthReport: {
+  key: string;
+  expiresAt: number;
+  report: Awaited<ReturnType<typeof runHealthProbe>>;
+} | null = null;
 
 /**
  * Live health probe. Key presence says nothing about provider
@@ -315,7 +322,7 @@ const HEALTH_PROBE_TIMEOUT_MS = 8000;
  * surfaces as `ai: "unavailable"` with `status: "degraded"`, telling
  * callers degraded mode is the only working path.
  */
-async function healthReport(env: Env) {
+async function runHealthProbe(env: Env) {
   // Workers AI disabled: Tier-2 health is the Gemini leg (or local-only
   // degradation), never the vestigial AI binding. Always probe; a missing
   // key fails fast (no model round) and reports unavailable/degraded.
@@ -375,6 +382,17 @@ async function healthReport(env: Env) {
     aiLatencyMs,
     db,
   };
+}
+
+async function healthReport(env: Env) {
+  const now = Date.now();
+  const key = `${Boolean(env.DB)}:${Boolean(env.AI)}:${env.GOOGLE_API_KEY ?? ""}`;
+  if (cachedHealthReport && cachedHealthReport.key === key && cachedHealthReport.expiresAt > now) {
+    return cachedHealthReport.report;
+  }
+  const report = await runHealthProbe(env);
+  cachedHealthReport = { key, expiresAt: now + HEALTH_CACHE_TTL_MS, report };
+  return report;
 }
 
 /**
